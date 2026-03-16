@@ -1,0 +1,80 @@
+{
+  "id": "82e3cbe0-6cc7-4d45-8bd0-2dd65d84a0e2",
+  "name": "Finance Demo Intent",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "finance-demo",
+        "responseMode": "lastNode",
+        "options": {}
+      },
+      "id": "webhook-finance-demo",
+      "name": "Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 1,
+      "position": [
+        260,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "=https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key={{$env.GEMINI_API_KEY}}",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ { contents: [{ role: 'user', parts: [{ text: `${$json.systemPrompt}\\n\\nUser message: ${$json.message}` }] }], generationConfig: { temperature: 0.2, responseMimeType: 'application/json' } } }}",
+        "options": {}
+      },
+      "id": "gemini-request",
+      "name": "Gemini Request",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        520,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "const raw = $json.candidates?.[0]?.content?.parts?.[0]?.text;\nif (!raw) {\n  throw new Error('Gemini response did not contain JSON text');\n}\n\nconst message = $items('Webhook', 0, 0)?.[0]?.json?.body?.message || '';\n\nconst normalize = (value) => {\n  if (!value || typeof value !== 'object') {\n    return null;\n  }\n\n  const cubeQuery = value.cubeQuery || value.query || value.cube_query;\n  const visualization = value.visualization || value.chart || value.visualisation;\n  const reply = value.reply || value.message || value.summary || value.text;\n\n  const normalized = {};\n  if (reply) normalized.reply = reply;\n  if (cubeQuery && typeof cubeQuery === 'object') normalized.cubeQuery = cubeQuery;\n  if (visualization && typeof visualization === 'object') normalized.visualization = visualization;\n\n  if (!normalized.reply) {\n    if (normalized.visualization?.title) {\n      normalized.reply = `Generated ${normalized.visualization.title}.`;\n    } else if (normalized.cubeQuery) {\n      normalized.reply = 'Generated a finance chart.';\n    } else {\n      return null;\n    }\n  }\n\n  return normalized;\n};\n\nconst extractJson = (text) => {\n  const trimmed = text.trim();\n  const candidates = [trimmed];\n  const fenced = trimmed.match(/```(?:json)?\\s*([\\s\\S]*?)\\s*```/i);\n  if (fenced?.[1]) candidates.push(fenced[1].trim());\n  const start = trimmed.indexOf('{');\n  const end = trimmed.lastIndexOf('}');\n  if (start !== -1 && end !== -1 && end > start) {\n    candidates.push(trimmed.slice(start, end + 1));\n  }\n\n  for (const candidate of candidates) {\n    try {\n      return JSON.parse(candidate);\n    } catch {}\n  }\n\n  return null;\n};\n\nconst buildFallback = (inputMessage) => {\n  const text = inputMessage.toLowerCase();\n  const aliases = [\n    [['revenue', 'sales', 'arr', 'mrr'], 'FinancialKpiMonthly.revenue', 'Revenue'],\n    [['cogs', 'cost of goods'], 'FinancialKpiMonthly.cogs', 'COGS'],\n    [['opex', 'operating expense'], 'FinancialKpiMonthly.opex', 'OPEX'],\n    [['gross profit'], 'FinancialKpiMonthly.grossProfit', 'Gross Profit'],\n    [['net profit', 'profit', 'net income', 'earnings', 'margin'], 'FinancialKpiMonthly.netProfit', 'Net Profit'],\n    [['customers', 'customer', 'users', 'accounts'], 'FinancialKpiMonthly.customers', 'Customers'],\n    [['churn'], 'FinancialKpiMonthly.churnRate', 'Churn Rate'],\n  ];\n\n  const measures = [];\n  const labels = {};\n  for (const [keys, measure, label] of aliases) {\n    if (keys.some((key) => text.includes(key))) {\n      measures.push(measure);\n      labels[measure] = label;\n    }\n  }\n\n  if (!measures.length) {\n    return {\n      reply: 'Ask about revenue, net profit, customers, churn, COGS, or OPEX and I will generate a chart.',\n      debug: { generator: 'n8n-fallback', rawPreview: raw.slice(0, 400) },\n    };\n  }\n\n  const monthMatch = text.match(/(?:last|past)\\s+(\\d+)\\s+months?/);\n  const yearMatch = text.match(/(?:last|past)\\s+(\\d+)\\s+years?/);\n  const months = monthMatch ? Number(monthMatch[1]) : yearMatch ? Number(yearMatch[1]) * 12 : null;\n  const wantsKpi = ['kpi', 'latest', 'current', 'today', 'now'].some((token) => text.includes(token));\n  const type = wantsKpi && measures.length === 1 ? 'kpi' : text.includes('bar') ? 'bar' : 'line';\n\n  const cubeQuery = {\n    measures,\n    timeDimensions: [{\n      dimension: 'FinancialKpiMonthly.month',\n      granularity: 'month',\n    }],\n    order: {\n      'FinancialKpiMonthly.month': type === 'kpi' ? 'desc' : 'asc',\n    },\n  };\n\n  if (months) {\n    const end = new Date();\n    end.setUTCDate(1);\n    const start = new Date(Date.UTC(end.getUTCFullYear(), end.getUTCMonth() - (months - 1), 1));\n    cubeQuery.timeDimensions[0].dateRange = [start.toISOString().slice(0, 10), end.toISOString().slice(0, 10)];\n  }\n\n  if (type === 'kpi') {\n    cubeQuery.limit = 1;\n  }\n\n  const visualization = {\n    type,\n    title: measures.length === 1 ? labels[measures[0]] : measures.map((measure) => labels[measure]).join(' vs '),\n  };\n\n  if (type !== 'kpi') {\n    visualization.x = 'FinancialKpiMonthly.month';\n  }\n\n  if (measures.length === 1) {\n    visualization.y = measures[0];\n  } else {\n    visualization.series = measures.map((measure) => ({ y: measure, label: labels[measure] }));\n  }\n\n  return {\n    reply: months ? `Generated a chart for the last ${months} months.` : 'Generated a finance chart.',\n    cubeQuery,\n    visualization,\n    debug: { generator: 'n8n-fallback', rawPreview: raw.slice(0, 400) },\n  };\n};\n\nconst parsed = normalize(extractJson(raw)) || buildFallback(message);\n\nreturn [{\n  json: {\n    ...parsed,\n    debug: parsed.debug || {\n      generator: 'n8n-gemini',\n      rawPreview: raw.slice(0, 400),\n    },\n  },\n}];"
+      },
+      "id": "parse-gemini-json",
+      "name": "Parse Gemini JSON",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        780,
+        300
+      ]
+    }
+  ],
+  "connections": {
+    "Webhook": {
+      "main": [
+        [
+          {
+            "node": "Gemini Request",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Gemini Request": {
+      "main": [
+        [
+          {
+            "node": "Parse Gemini JSON",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": true,
+  "settings": {},
+  "versionId": "8c7b6bb3-8758-4ce4-a535-d7d32f984e83"
+}
